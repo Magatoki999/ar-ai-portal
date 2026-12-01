@@ -58,7 +58,9 @@ def _pcm_to_wav(pcm: bytes) -> bytes:
     return buf.getvalue()
 
 
-def _transcribe_sync(wav_bytes: bytes) -> str:
+def _transcribe_sync(wav_bytes: bytes, language: str = "") -> str:
+    if language not in ("", "ja"):
+        raise ValueError("unsupported language")
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
         raise RuntimeError("OPENAI_API_KEY is not set")
@@ -74,7 +76,8 @@ def _transcribe_sync(wav_bytes: bytes) -> str:
 
     body = bytearray()
     body += field("model", "gpt-4o-mini-transcribe")
-    # 発話の言語を自動判定するため、language は送らない。
+    if language:
+        body += field("language", language)
     body += (
         f"--{boundary}\r\n"
         'Content-Disposition: form-data; name="file"; filename="g2.wav"\r\n'
@@ -108,7 +111,9 @@ def _transcribe_sync(wav_bytes: bytes) -> str:
 
 
 @router.post("/api/glasses/transcribe")
-async def glasses_transcribe(request: Request):
+async def glasses_transcribe(request: Request, language: str = ""):
+    if language not in ("", "ja"):
+        raise HTTPException(status_code=400, detail="unsupported language")
     pcm = await request.body()
 
     # 16 kHz * 2 bytes = 32,000 bytes/sec.
@@ -124,9 +129,15 @@ async def glasses_transcribe(request: Request):
         stats = _analyze_pcm16le(pcm)
         print(f"[G2 STT] PCM stats: {stats}")
         wav_bytes = _pcm_to_wav(pcm)
-        text = await asyncio.to_thread(_transcribe_sync, wav_bytes)
+        if language:
+            text = await asyncio.to_thread(_transcribe_sync, wav_bytes, language)
+        else:
+            text = await asyncio.to_thread(_transcribe_sync, wav_bytes)
         print(f"[G2 STT] transcript={text!r}")
-        return {"text": text, "pcm": stats}
+        result = {"text": text, "pcm": stats}
+        if language:
+            result["language"] = language
+        return result
     except Exception as e:
         print(f"[G2 STT] {e}")
         raise HTTPException(status_code=500, detail=str(e))
