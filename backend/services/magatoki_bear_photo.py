@@ -57,7 +57,7 @@ async def share(request: Request, response: Response, x_magatoki_bear_token: str
     return {"code": code, "expires_in": TTL}
 
 class PhotoQuestion(BaseModel):
-    code: str = Field(pattern=r"^[0-9]{8}$")
+    code: str | None = Field(default=None, pattern=r"^[0-9]{8}$")
     question: str = Field(default="写真に何が写っていますか？", min_length=1, max_length=240)
 
 async def describe(jpeg: bytes, question: str, key: str) -> str:
@@ -94,7 +94,7 @@ async def ask(payload: PhotoQuestion, response: Response, x_magatoki_bear_token:
     if not payload.question.strip():
         raise HTTPException(422, "Question is empty")
     photo = _pending
-    if photo is None or not hmac.compare_digest(photo.code, payload.code):
+    if photo is None or (payload.code is not None and not hmac.compare_digest(photo.code, payload.code)):
         raise HTTPException(404, "Photo code expired or not found")
     clear()  # Consume before awaiting; concurrent requests cannot reuse it.
     try:
