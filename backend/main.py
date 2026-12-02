@@ -522,6 +522,8 @@ def _image_translation_language(message: str) -> str | None:
 # The watch's bear conversation uses its own model and does not enter Ruki's graph.
 from services.magatoki_muse_route import router as magatoki_muse_router
 app.include_router(magatoki_muse_router)
+from services.magatoki_bear_photo import router as magatoki_bear_photo_router
+app.include_router(magatoki_bear_photo_router)
 
 
 @app.post("/api/chat")
