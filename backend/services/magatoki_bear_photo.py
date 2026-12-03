@@ -85,6 +85,29 @@ async def describe(jpeg: bytes, question: str, key: str) -> str:
             raise ValueError("Empty vision reply")
         return reply.strip()
 
+
+_latest_caption = None
+_caption_expiry = None
+
+def _clear_caption():
+    global _latest_caption, _caption_expiry
+    _latest_caption = None
+    if _caption_expiry is not None:
+        _caption_expiry.cancel()
+        _caption_expiry = None
+
+def _remember_caption(reply: str):
+    global _latest_caption, _caption_expiry
+    _clear_caption()
+    _latest_caption = {"id": secrets.token_hex(12), "reply": reply}
+    _caption_expiry = asyncio.get_running_loop().call_later(TTL, _clear_caption)
+
+@router.get("/latest-caption")
+async def latest_caption(response: Response, x_magatoki_bear_token: str = Header(default="")):
+    authorize(x_magatoki_bear_token)
+    response.headers["Cache-Control"] = "no-store"
+    return _latest_caption or {}
+
 @router.post("/ask")
 async def ask(payload: PhotoQuestion, response: Response, x_magatoki_bear_token: str = Header(default="")):
     authorize(x_magatoki_bear_token)
@@ -102,4 +125,5 @@ async def ask(payload: PhotoQuestion, response: Response, x_magatoki_bear_token:
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
         raise HTTPException(502, "Photo analysis failed; share the photo again") from None
     response.headers["Cache-Control"] = "no-store"
+    _remember_caption(reply)
     return {"reply": reply}
