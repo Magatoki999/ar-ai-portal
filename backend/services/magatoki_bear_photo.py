@@ -170,45 +170,148 @@ async def ask(payload: PhotoQuestion, response: Response, x_magatoki_bear_token:
     return {"reply": reply}
 
 
-_DAILY_SF = [
-    {
-        "novel": {
-            "id": "9784150125066",
-            "title": "\u30d7\u30ed\u30b8\u30a7\u30af\u30c8\u30fb\u30d8\u30a4\u30eb\u30fb\u30e1\u30a2\u30ea\u30fc \u4e0a",
-            "source": "https://www.hayakawa-online.co.jp/shop/g/g0000012506/",
-        },
-        "comic": {
-            "id": "9784063287356",
-            "title": "\u30d7\u30e9\u30cd\u30c6\u30b9 1",
-            "source": "https://www.kodansha.co.jp/comic/products/0000007603",
-        },
-    },
-    {
-        "novel": {
-            "id": "9784488663315",
-            "title": "\u661f\u3092\u7d99\u3050\u3082\u306e",
-            "source": "https://ndlsearch.ndl.go.jp/books/R100000002-I032900979",
-        },
-        "comic": {
-            "id": "shogakukan-091838880000d0000000",
-            "title": "\u661f\u3092\u7d99\u3050\u3082\u306e 1",
-            "source": "https://e-comi.shogakukan.co.jp/books/091838880000d0000000",
-        },
-    },
-]
+import hashlib
+import json
+import unicodedata
+from urllib.parse import urlsplit
+
+_SF_TABLE = "magatoki_daily_sf_history"
+_sf_lock = asyncio.Lock()
+
+def _sf_today():
+    from datetime import datetime, timedelta, timezone
+    return datetime.now(timezone(timedelta(hours=9))).date()
+
+async def _sf_db(method, params, payload=None, prefer=None):
+    base = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    if not base.startswith("https://") or not key:
+        raise HTTPException(503, "SF history is not configured")
+    headers = {"apikey": key, "Authorization": "Bearer " + key}
+    if prefer:
+        headers["Prefer"] = prefer
+    try:
+        async with httpx.AsyncClient(timeout=12) as client:
+            response = await client.request(
+                method, base + "/rest/v1/" + _SF_TABLE,
+                headers=headers, params=params, json=payload,
+            )
+        response.raise_for_status()
+        return response.json() if response.content else []
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(502, "SF history is unavailable") from None
+
+def _sf_norm(title):
+    return "".join(c for c in unicodedata.normalize("NFKC", title).casefold()
+                   if c.isalnum())
+
+def _sf_url(value):
+    url = urlsplit(value)
+    if url.scheme != "https" or not url.hostname or url.username or url.password:
+        raise ValueError("Invalid source URL")
+    return (url.hostname.lower(), url.path.rstrip("/"))
+
+async def _sf_search(history):
+    key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not key:
+        raise HTTPException(503, "SF search is not configured")
+    recent = [row[k] for row in history for k in ("novel", "comic")]
+    excluded = [{"title": b["title"], "source": b["source"]} for b in recent]
+    prompt = (
+        "Actually use web search to discover two Japanese-readable science fiction books: "
+        "one prose novel and one comic volume. Seek distinct works, including older ones. "
+        "Verify each title and author on a publisher product page or a library bibliographic record. "
+        "Do not reuse any excluded work, even in another edition, and do not pick a novel "
+        "and a comic adaptation of that novel together. "
+        "Return a JSON object with exactly novel and comic; each has title, author, source. "
+        "Use Japanese published titles, author names, and the exact HTTPS URL from search. "
+        "Choose only works actually verified. Excluded works: "
+        + json.dumps(excluded, ensure_ascii=False)
+    )
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                "https://api.openai.com/v1/responses",
+                headers={"Authorization": "Bearer " + key},
+                json={
+                    "model": os.getenv("MAGATOKI_SF_SEARCH_MODEL", "gpt-4.1-mini"),
+                    "input": prompt,
+                    "tools": [{"type": "web_search"}],
+                    "tool_choice": "required",
+                    "include": ["web_search_call.action.sources"],
+                    "text": {"format": {"type": "json_object"}},
+                    "store": False,
+                    "max_output_tokens": 1600,
+                },
+            )
+        response.raise_for_status()
+        output = response.json()["output"]
+        sources = set()
+        parts = []
+        for item in output:
+            if item.get("type") == "web_search_call":
+                for source in (item.get("action") or {}).get("sources", []):
+                    if source.get("url", "").startswith("https://"):
+                        sources.add(_sf_url(source["url"]))
+            if item.get("type") == "message":
+                for content in item.get("content", []):
+                    if content.get("type") != "output_text":
+                        continue
+                    parts.append(content["text"])
+                    for note in content.get("annotations", []):
+                        if note.get("type") == "url_citation" and note.get("url", "").startswith("https://"):
+                            sources.add(_sf_url(note["url"]))
+
+        found = json.loads("".join(parts))
+        used_titles = {_sf_norm(b["title"]) for b in recent}
+        used_urls = {_sf_url(b["source"]) for b in recent}
+        pair = {}
+        for kind in ("novel", "comic"):
+            book = found[kind]
+            title, author, source = (book[k].strip() for k in ("title", "author", "source"))
+            name, link = _sf_norm(title), _sf_url(source)
+            if (not name or not author or len(title) > 80 or len(author) > 80
+                    or len(source) > 500 or link not in sources
+                    or name in used_titles or link in used_urls):
+                raise ValueError("Unverified or repeated pick")
+            used_titles.add(name)
+            used_urls.add(link)
+            book_id = hashlib.sha256((kind + ":" + source).encode()).hexdigest()[:24]
+            pair[kind] = {"id": book_id, "title": title, "author": author, "source": source}
+        return pair
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(502, "Could not verify today's SF picks") from None
+
+def _sf_public(row):
+    return {
+        "id": "daily-sf-" + row["selection_date"],
+        "novel": row["novel"],
+        "comic": row["comic"],
+    }
 
 @router.get("/daily-sf")
 async def daily_sf(response: Response, x_magatoki_bear_token: str = Header(default="")):
-    from datetime import datetime, timedelta, timezone
+    from datetime import timedelta
 
     authorize(x_magatoki_bear_token)
-    today = datetime.now(timezone(timedelta(hours=9))).date()
-    pair = _DAILY_SF[today.toordinal() % len(_DAILY_SF)]
+    today = _sf_today()
+    params = {"selection_date": "eq." + today.isoformat(), "limit": "1"}
+    async with _sf_lock:
+        rows = await _sf_db("GET", params)
+        if not rows:
+            history = await _sf_db("GET", {
+                "selection_date": "gte." + (today - timedelta(days=30)).isoformat(),
+                "order": "selection_date.desc", "limit": "30",
+            })
+            pair = await _sf_search(history)
+            await _sf_db("POST", {"on_conflict": "selection_date"},
+                         {"selection_date": today.isoformat(), **pair},
+                         "resolution=ignore-duplicates,return=minimal")
+            rows = await _sf_db("GET", params)
+        if not rows:
+            raise HTTPException(502, "Today's SF picks could not be saved")
     response.headers["Cache-Control"] = "no-store"
-    return {"id": "daily-sf-" + today.isoformat(), **pair}
-
-
-_last_delivered_sf: dict | None = None
+    return _sf_public(rows[0])
 
 class DailySFDelivery(BaseModel):
     id: str = Field(pattern=r"^daily-sf-[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -219,21 +322,22 @@ class DailySFDelivery(BaseModel):
 async def record_daily_sf_delivery(
     delivery: DailySFDelivery, x_magatoki_bear_token: str = Header(default="")
 ):
-    from datetime import date, datetime, timedelta, timezone
+    from datetime import date, datetime, timezone
 
     authorize(x_magatoki_bear_token)
     try:
         day = date.fromisoformat(delivery.id.removeprefix("daily-sf-"))
     except ValueError:
         raise HTTPException(422, "Invalid selection date") from None
-    today = datetime.now(timezone(timedelta(hours=9))).date()
-    if (today - day).days not in (0, 1):
+    if (_sf_today() - day).days not in (0, 1):
         raise HTTPException(409, "Selection expired")
-    pair = _DAILY_SF[day.toordinal() % len(_DAILY_SF)]
-    if (delivery.novel_id, delivery.comic_id) != (pair["novel"]["id"], pair["comic"]["id"]):
+    params = {"selection_date": "eq." + day.isoformat()}
+    rows = await _sf_db("GET", params)
+    if not rows or (rows[0]["novel"]["id"], rows[0]["comic"]["id"]) != (
+        delivery.novel_id, delivery.comic_id
+    ):
         raise HTTPException(409, "Selection does not match")
-    global _last_delivered_sf
-    _last_delivered_sf = {"id": delivery.id, **pair}
+    await _sf_db("PATCH", params, {"delivered_at": datetime.now(timezone.utc).isoformat()})
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 @router.get("/daily-sf/delivered")
@@ -241,5 +345,8 @@ async def last_daily_sf_delivery(
     response: Response, x_magatoki_bear_token: str = Header(default="")
 ):
     authorize(x_magatoki_bear_token)
+    rows = await _sf_db("GET", {
+        "delivered_at": "not.is.null", "order": "delivered_at.desc", "limit": "1",
+    })
     response.headers["Cache-Control"] = "no-store"
-    return _last_delivered_sf or {}
+    return _sf_public(rows[0]) if rows else {}
