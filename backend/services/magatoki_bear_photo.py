@@ -96,11 +96,52 @@ def _clear_caption():
         _caption_expiry.cancel()
         _caption_expiry = None
 
-def _remember_caption(reply: str):
+def _remember_caption(reply: str, kind: str = "photo"):
     global _latest_caption, _caption_expiry
     _clear_caption()
-    _latest_caption = {"id": secrets.token_hex(12), "reply": reply}
+    _latest_caption = {"id": secrets.token_hex(12), "reply": reply, "kind": kind}
     _caption_expiry = asyncio.get_running_loop().call_later(TTL, _clear_caption)
+
+
+CAPTION_LEASE_SECONDS = 12
+_muse_caption_until = 0.0
+
+def _muse_caption_enabled():
+    return asyncio.get_running_loop().time() < _muse_caption_until
+
+@router.post("/caption-listener")
+async def caption_listener(enabled: bool, response: Response,
+                           x_magatoki_bear_token: str = Header(default="")):
+    authorize(x_magatoki_bear_token)
+    global _muse_caption_until
+    _muse_caption_until = (
+        asyncio.get_running_loop().time() + CAPTION_LEASE_SECONDS
+        if enabled else 0.0
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return {"enabled": enabled}
+
+@router.get("/caption-listener")
+async def caption_listener_status(response: Response,
+                                  x_magatoki_bear_token: str = Header(default="")):
+    authorize(x_magatoki_bear_token)
+    response.headers["Cache-Control"] = "no-store"
+    return {"enabled": _muse_caption_enabled()}
+
+class MuseCaption(BaseModel):
+    reply: str = Field(min_length=1, max_length=600)
+
+@router.post("/muse-caption", status_code=204)
+async def accept_muse_caption(payload: MuseCaption,
+                              x_magatoki_bear_token: str = Header(default="")):
+    authorize(x_magatoki_bear_token)
+    if not _muse_caption_enabled():
+        raise HTTPException(409, "No active caption listener")
+    reply = payload.reply.strip()
+    if not reply:
+        raise HTTPException(422, "Caption is empty")
+    _remember_caption(reply, "muse")
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 @router.get("/latest-caption")
 async def latest_caption(response: Response, x_magatoki_bear_token: str = Header(default="")):
