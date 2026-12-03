@@ -206,3 +206,40 @@ async def daily_sf(response: Response, x_magatoki_bear_token: str = Header(defau
     pair = _DAILY_SF[today.toordinal() % len(_DAILY_SF)]
     response.headers["Cache-Control"] = "no-store"
     return {"id": "daily-sf-" + today.isoformat(), **pair}
+
+
+_last_delivered_sf: dict | None = None
+
+class DailySFDelivery(BaseModel):
+    id: str = Field(pattern=r"^daily-sf-[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    novel_id: str = Field(min_length=1, max_length=80)
+    comic_id: str = Field(min_length=1, max_length=80)
+
+@router.post("/daily-sf/delivered", status_code=204)
+async def record_daily_sf_delivery(
+    delivery: DailySFDelivery, x_magatoki_bear_token: str = Header(default="")
+):
+    from datetime import date, datetime, timedelta, timezone
+
+    authorize(x_magatoki_bear_token)
+    try:
+        day = date.fromisoformat(delivery.id.removeprefix("daily-sf-"))
+    except ValueError:
+        raise HTTPException(422, "Invalid selection date") from None
+    today = datetime.now(timezone(timedelta(hours=9))).date()
+    if (today - day).days not in (0, 1):
+        raise HTTPException(409, "Selection expired")
+    pair = _DAILY_SF[day.toordinal() % len(_DAILY_SF)]
+    if (delivery.novel_id, delivery.comic_id) != (pair["novel"]["id"], pair["comic"]["id"]):
+        raise HTTPException(409, "Selection does not match")
+    global _last_delivered_sf
+    _last_delivered_sf = {"id": delivery.id, **pair}
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+@router.get("/daily-sf/delivered")
+async def last_daily_sf_delivery(
+    response: Response, x_magatoki_bear_token: str = Header(default="")
+):
+    authorize(x_magatoki_bear_token)
+    response.headers["Cache-Control"] = "no-store"
+    return _last_delivered_sf or {}
