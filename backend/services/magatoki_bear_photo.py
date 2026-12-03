@@ -279,7 +279,33 @@ async def _sf_search(history):
             book_id = hashlib.sha256((kind + ":" + source).encode()).hexdigest()[:24]
             pair[kind] = {"id": book_id, "title": title, "author": author, "source": source}
         return pair
-    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        frame = exc.__traceback__
+        while frame is not None and frame.tb_frame.f_code.co_name != "_sf_search":
+            frame = frame.tb_next
+        line = frame.tb_lineno if frame is not None else 0
+        reason = str(exc) if type(exc) is ValueError and str(exc) in {
+            "Unverified or repeated pick", "Source mismatch",
+            "Duplicate book", "Invalid book fields", "Invalid source URL",
+        } else "-"
+        if isinstance(exc, httpx.HTTPStatusError):
+            def safe_field(value):
+                value = str(value or "-")
+                return value if re_safe_sf_field(value) else "-"
+            def re_safe_sf_field(value):
+                return len(value) <= 80 and all(
+                    c.isascii() and (c.isalnum() or c in "._-[]") for c in value
+                )
+            try:
+                error = exc.response.json().get("error") or {}
+                code = safe_field(error.get("code"))
+                param = safe_field(error.get("param"))
+            except (ValueError, AttributeError):
+                code = param = "-"
+            print(f"[daily-sf] line={line} http={exc.response.status_code} code={code} param={param}", flush=True)
+        else:
+            search_sources = locals().get("sources", ())
+            print(f"[daily-sf] line={line} error={type(exc).__name__} reason={reason} sources={len(search_sources)}", flush=True)
         raise HTTPException(502, "Could not verify today's SF picks") from None
 
 def _sf_public(row):
