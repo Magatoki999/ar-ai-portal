@@ -168,3 +168,41 @@ async def ask(payload: PhotoQuestion, response: Response, x_magatoki_bear_token:
     response.headers["Cache-Control"] = "no-store"
     _remember_caption(reply)
     return {"reply": reply}
+
+
+_DAILY_SF = [
+    {
+        "novel": {
+            "id": "9784150125066",
+            "title": "\u30d7\u30ed\u30b8\u30a7\u30af\u30c8\u30fb\u30d8\u30a4\u30eb\u30fb\u30e1\u30a2\u30ea\u30fc \u4e0a",
+            "source": "https://www.hayakawa-online.co.jp/shop/g/g0000012506/",
+        },
+        "comic": {
+            "id": "9784063287356",
+            "title": "\u30d7\u30e9\u30cd\u30c6\u30b9 1",
+            "source": "https://www.kodansha.co.jp/comic/products/0000007603",
+        },
+    },
+    {
+        "novel": {
+            "id": "9784488663315",
+            "title": "\u661f\u3092\u7d99\u3050\u3082\u306e",
+            "source": "https://ndlsearch.ndl.go.jp/books/R100000002-I032900979",
+        },
+        "comic": {
+            "id": "shogakukan-091838880000d0000000",
+            "title": "\u661f\u3092\u7d99\u3050\u3082\u306e 1",
+            "source": "https://e-comi.shogakukan.co.jp/books/091838880000d0000000",
+        },
+    },
+]
+
+@router.get("/daily-sf")
+async def daily_sf(response: Response, x_magatoki_bear_token: str = Header(default="")):
+    from datetime import datetime, timedelta, timezone
+
+    authorize(x_magatoki_bear_token)
+    today = datetime.now(timezone(timedelta(hours=9))).date()
+    pair = _DAILY_SF[today.toordinal() % len(_DAILY_SF)]
+    response.headers["Cache-Control"] = "no-store"
+    return {"id": "daily-sf-" + today.isoformat(), **pair}
