@@ -223,7 +223,7 @@ async def _sf_search(history):
         "Verify each title and author on a publisher product page or a library bibliographic record. "
         "Do not reuse any excluded work, even in another edition, and do not pick a novel "
         "and a comic adaptation of that novel together. "
-        "Return a JSON object with exactly novel and comic; each has title, author, source. "
+        "Return only a JSON object, without prose or markdown. Its keys must be novel and comic; each has title, author, source. "
         "Use Japanese published titles, author names, and the exact HTTPS URL from search. "
         "Choose only works actually verified. Excluded works: "
         + json.dumps(excluded, ensure_ascii=False)
@@ -239,7 +239,6 @@ async def _sf_search(history):
                     "tools": [{"type": "web_search"}],
                     "tool_choice": "required",
                     "include": ["web_search_call.action.sources"],
-                    "text": {"format": {"type": "json_object"}},
                     "store": False,
                     "max_output_tokens": 1600,
                 },
@@ -262,7 +261,12 @@ async def _sf_search(history):
                         if note.get("type") == "url_citation" and note.get("url", "").startswith("https://"):
                             sources.add(_sf_url(note["url"]))
 
-        found = json.loads("".join(parts))
+        raw = "".join(parts).strip()
+        # Allow a JSON object wrapped in a Markdown fence or brief prose.
+        first, last = raw.find("{"), raw.rfind("}")
+        if first < 0 or last < first:
+            raise ValueError("Missing book JSON")
+        found = json.loads(raw[first:last + 1])
         used_titles = {_sf_norm(b["title"]) for b in recent}
         used_urls = {_sf_url(b["source"]) for b in recent}
         pair = {}
