@@ -168,3 +168,22 @@ async def ask(payload: PhotoQuestion, response: Response, x_magatoki_bear_token:
     response.headers["Cache-Control"] = "no-store"
     _remember_caption(reply)
     return {"reply": reply}
+
+@router.post("/ask-muse")
+async def ask_muse(payload: PhotoQuestion, response: Response, x_magatoki_bear_token: str = Header(default="")):
+    authorize(x_magatoki_bear_token)
+    key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not key:
+        raise HTTPException(503, "Photo analysis is not configured")
+    if not payload.question.strip():
+        raise HTTPException(422, "Question is empty")
+    photo = _pending
+    if photo is None or (payload.code is not None and not hmac.compare_digest(photo.code, payload.code)):
+        raise HTTPException(404, "Photo code expired or not found")
+    try:
+        reply = await describe(photo.jpeg, payload.question.strip(), key)
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+        raise HTTPException(502, "Photo analysis failed; share the photo again") from None
+    response.headers["Cache-Control"] = "no-store"
+    _remember_caption(reply)
+    return {"reply": reply}
