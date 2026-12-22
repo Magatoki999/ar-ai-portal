@@ -87,6 +87,17 @@ def entry_label(kind: int, quantity: int) -> str:
     return f"{label}（{quantity}回）" if quantity != 1 else label
 
 
+def care_wish(energy: int, mode: int) -> tuple[str, str]:
+    if mode:
+        return "すやすや…", "起きたら、また一緒に観測しよう。"
+    # Same thresholds as the AtomS3 display.
+    if energy <= 25:
+        return "少し休んでもいい？", "「アシェルを寝かせて」と声をかける。"
+    if energy <= 65:
+        return "紅茶でひと息つきたいな。", "「アシェルに紅茶をあげて」と声をかける。"
+    return "何か面白いもの、見つけた？", "iPhoneで写真を共有して、G2で何が写っているか聞く。"
+
+
 @router.get("", response_class=HTMLResponse)
 async def journal(request: Request, credentials: HTTPBasicCredentials | None = Depends(basic)):
     password = credentials.password if credentials and credentials.username == "aciel" else ""
@@ -134,9 +145,13 @@ async def journal(request: Request, credentials: HTTPBasicCredentials | None = D
     art = "idle"
     values = dict(mode="同期待ち", energy="—", points="—", days="—", meter=0,
                   updated="まだ同期されていません",
+                  wish="アシェルの様子は同期待ちです。",
+                  care_hint="AtomS3とStopWatchが近くにあると自動で同期します。",
                   unlock="最初の同期後に、次の装備までの条件が表示されます。")
     if state:
         points, days, mode = state["points"], state["days"], state["mode"]
+        wish, care_hint = care_wish(state["energy"], mode)
+        values.update(wish=wish, care_hint=care_hint)
         headphones = points >= 500 and days >= 10
         emerald = points >= 1000 and days >= 20
         art = ("dark" if mode == 2 else "sleep") if mode else (

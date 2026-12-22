@@ -14,6 +14,7 @@ a{color:var(--accent);font-weight:700}a:focus-visible{outline:2px solid var(--ac
 .hero{margin:1.25rem 0 2rem;background:#fffdf7;display:grid;grid-template-columns:auto 1fr;align-items:center;gap:1.5rem;padding:1.25rem;border:1px solid var(--line)}
 .hero img{width:clamp(128px,30vw,256px);height:auto;aspect-ratio:1;image-rendering:pixelated;display:block}
 dl{margin:.5rem 0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.75rem}dt,time,small{color:var(--muted)}dd{margin:0;font-size:1.4rem;font-weight:720;font-variant-numeric:tabular-nums}
+.wish{border-left:3px solid var(--accent);padding:.45rem .75rem;background:#eaf2eb;margin:.8rem 0}.wish small{display:block}
 progress{width:100%;accent-color:var(--accent);height:.75rem}p{margin:.6rem 0 0}
 ol{list-style:none;margin:.8rem 0;padding:0;border-top:1px solid var(--line)}li{display:flex;justify-content:space-between;gap:.4rem 1rem;flex-wrap:wrap;padding:.7rem 0;border-bottom:1px solid var(--line)}
 @media(max-width:530px){.hero{grid-template-columns:1fr}.hero img{width:min(100%,256px);margin:auto}}
@@ -26,6 +27,7 @@ ol{list-style:none;margin:.8rem 0;padding:0;border-top:1px solid var(--line)}li{
 <div><h2>$mode</h2>
 <dl><div><dt>元気</dt><dd>$energy</dd></div><div><dt>成長点</dt><dd>$points</dd></div><div><dt>観測日数</dt><dd>$days</dd></div></dl>
 <progress max="100" value="$meter" aria-label="元気ポイント"></progress>
+<div class="wish"><strong>$wish</strong><small>$care_hint</small></div>
 <p>$unlock</p>
 <small>最終同期 $updated</small></div>
 </section>
