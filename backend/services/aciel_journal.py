@@ -6,6 +6,7 @@ from pathlib import Path
 from string import Template
 import os
 import secrets
+from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -32,6 +33,9 @@ class Snapshot(BaseModel):
     points: int = Field(ge=0, le=9999)
     days: int = Field(ge=0, le=65535)
     tea_count: int = Field(ge=0, le=2**32 - 1)
+    events: list[Annotated[int, Field(ge=0, le=16777215)]] | None = Field(
+        default=None, min_length=5, max_length=5
+    )
 
 
 def require_secret(name: str, provided: str, challenge: bool = False) -> None:
@@ -58,10 +62,11 @@ def database() -> httpx.AsyncClient:
 @router.post("/sync")
 async def sync(data: Snapshot, x_magatoki_bear_token: str = Header(default="")):
     require_secret("MAGATOKI_BEAR_ACCESS_TOKEN", x_magatoki_bear_token)
-    payload = {f"p_{key}": value for key, value in data.model_dump().items()}
+    payload = {f"p_{key}": value for key, value in data.model_dump(exclude_none=True).items()}
+    rpc = "aciel_journal_sync_v2" if data.events is not None else "aciel_journal_sync"
     try:
         async with database() as db:
-            result = await db.post("rpc/aciel_journal_sync", json=payload)
+            result = await db.post(f"rpc/{rpc}", json=payload)
             result.raise_for_status()
     except httpx.HTTPError:
         raise HTTPException(502, "Journal storage is unavailable") from None
@@ -70,6 +75,16 @@ async def sync(data: Snapshot, x_magatoki_bear_token: str = Header(default="")):
 
 def local_time(iso: str) -> str:
     return datetime.fromisoformat(iso).astimezone(jst).strftime("%Y/%m/%d %H:%M")
+
+
+def entry_label(kind: int, quantity: int) -> str:
+    if kind == 0:
+        return f"紅茶を{quantity}杯飲んだ"
+    label = (
+        "写真を観測した", "眠りについた", "起きた",
+        "光るヘッドホンを獲得した", "エメラルドのベストを獲得した",
+    )[kind - 1]
+    return f"{label}（{quantity}回）" if quantity != 1 else label
 
 
 @router.get("", response_class=HTMLResponse)
@@ -97,7 +112,22 @@ async def journal(request: Request, credentials: HTTPBasicCredentials | None = D
                     },
                 )
                 history.raise_for_status()
-                entries = history.json()
+                entries = [dict(kind=0, quantity=row["cups"], synced_at=row["synced_at"])
+                           for row in history.json()]
+                events = await db.get(
+                    "aciel_journal_events",
+                    params={
+                        "device_id": f"eq.{state['device_id']}",
+                        "select": "kind,quantity,synced_at",
+                        "order": "synced_at.desc,kind.asc,total.desc",
+                        "limit": 30,
+                    },
+                )
+                events.raise_for_status()
+                entries.extend(events.json())
+                entries.sort(
+                    key=lambda row: (-datetime.fromisoformat(row["synced_at"]).timestamp(), row["kind"])
+                )
     except (httpx.HTTPError, ValueError):
         raise HTTPException(502, "Journal storage is unavailable") from None
 
@@ -119,10 +149,10 @@ async def journal(request: Request, credentials: HTTPBasicCredentials | None = D
                       unlock="すべての装備を獲得しました。" if emerald else
                       f"{name}まで あと {max(0, goal_points - points):,}点・観測{max(0, goal_days - days)}日")
     items = "".join(
-        f'<li><strong>紅茶を{int(entry["cups"])}杯飲んだ</strong>'
-        f'<time>{local_time(entry["synced_at"])} JST</time></li>' for entry in entries
+        f'<li><strong>{entry_label(entry["kind"], entry["quantity"])}</strong>'
+        f'<time>{local_time(entry["synced_at"])} JST</time></li>' for entry in entries[:30]
     )
-    values["history"] = f"<ol>{items}</ol>" if items else "<p>紅茶の記録はまだありません。</p>"
+    values["history"] = f"<ol>{items}</ol>" if items else "<p>記録はまだありません。</p>"
     values["image"] = base64.b64encode((files / f"{art}.png").read_bytes()).decode("ascii")
     html = Template((files / "journal.html").read_text(encoding="utf-8"))
     return HTMLResponse(html.substitute(values, refresh=escape(request.url.path, quote=True)),
