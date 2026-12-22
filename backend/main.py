@@ -525,6 +525,9 @@ app.include_router(magatoki_muse_router)
 from services.magatoki_bear_photo import router as magatoki_bear_photo_router
 app.include_router(magatoki_bear_photo_router)
 
+from services.aciel_journal import router as aciel_journal_router
+app.include_router(aciel_journal_router)
+
 
 @app.post("/api/chat")
 async def chat_endpoint(payload: ChatMessage):
