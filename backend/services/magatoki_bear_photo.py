@@ -4,7 +4,7 @@ import base64
 import hmac
 import os
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request, Response
@@ -18,6 +18,7 @@ TTL = 180
 class Pending:
     code: str
     jpeg: bytes
+    photo_id: str = field(default_factory=lambda: secrets.token_hex(4))
 
 _pending: Pending | None = None
 _expiry: asyncio.TimerHandle | None = None
@@ -186,4 +187,4 @@ async def ask_muse(payload: PhotoQuestion, response: Response, x_magatoki_bear_t
         raise HTTPException(502, "Photo analysis failed; share the photo again") from None
     response.headers["Cache-Control"] = "no-store"
     _remember_caption(reply)
-    return {"reply": reply}
+    return {"reply": reply, "photo_id": photo.photo_id}
