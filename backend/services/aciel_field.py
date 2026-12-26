@@ -1,4 +1,6 @@
 """Private one-device relay from the Kitan Companion to StopWatch."""
+from typing import Literal
+
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -12,6 +14,7 @@ class Stamp(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     id: int = Field(ge=1, le=268435455)
     spot_id: str
+    outcome: Literal["stamp", "revisit"] = "stamp"
 
 
 @router.post("/stamp", status_code=204)
@@ -22,7 +25,7 @@ async def put_stamp(event: Stamp, x_aciel_field_token: str = Header(default=""))
     try:
         async with database() as db:
             reply = await db.post(
-                "aciel_field_stamps", json={"id": event.id},
+                "aciel_field_stamps", json={"id": event.id, "outcome": event.outcome},
                 headers={"Prefer": "resolution=ignore-duplicates,return=minimal"},
             )
             reply.raise_for_status()
@@ -38,10 +41,12 @@ async def get_stamp(id: int, x_magatoki_bear_token: str = Header(default="")):
         raise HTTPException(422, "Invalid investigation ID")
     try:
         async with database() as db:
-            result = await db.get("aciel_field_stamps", params={"id": f"eq.{id}", "select": "id"})
+            result = await db.get("aciel_field_stamps", params={"id": f"eq.{id}", "select": "outcome"})
             result.raise_for_status()
     except httpx.HTTPError:
         raise HTTPException(502, "Stamp storage unavailable") from None
     # Leave the receipt in place so network/advertising retries never lose it.
-    return Response(status_code=200 if result.json() else 204,
+    receipts = result.json()
+    status = (202 if receipts[0]["outcome"] == "revisit" else 200) if receipts else 204
+    return Response(status_code=status,
                     headers={"Cache-Control": "no-store"})
