@@ -1,5 +1,6 @@
 """Private one-device relay from the Kitan Companion to StopWatch."""
 from typing import Literal
+from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Response
@@ -14,17 +15,25 @@ ICHIJO = "2c403302-008d-4011-bdc3-c885c599d12a"
 class Stamp(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     id: int = Field(ge=1, le=268435455)
-    spot_id: str
+    spot_id: UUID = Field(strict=False)
     outcome: Literal["stamp", "revisit"] = "stamp"
 
 
 @router.post("/stamp", status_code=204)
 async def put_stamp(event: Stamp, x_aciel_field_token: str = Header(default="")):
     require_secret("ACIEL_FIELD_COMPANION_TOKEN", x_aciel_field_token)
-    if event.spot_id != ICHIJO:
-        raise HTTPException(422, "This trial uses Ichijo Modoribashi")
     try:
         async with database() as db:
+            prepared = await db.get("aciel_field_prepared", params={
+                "id": f"eq.{event.id}", "select": "spot_id",
+            })
+            prepared.raise_for_status()
+            rows = prepared.json()
+            if not rows:
+                raise HTTPException(422, "Prepare the investigation before sending an observation")
+            target = rows[0]["spot_id"] or ICHIJO
+            if str(event.spot_id) != target:
+                raise HTTPException(422, "Observation does not match the investigation destination")
             reply = await db.post(
                 "aciel_field_stamps", json={"id": event.id, "outcome": event.outcome},
                 headers={"Prefer": "resolution=ignore-duplicates,return=minimal"},
@@ -57,20 +66,27 @@ class Preparation(BaseModel):
     id: int = Field(ge=1, le=268435455)
 
 
+    spot_id: UUID | None = Field(default=None, strict=False)
+
+
 @router.post("/prepare", status_code=204)
 async def prepare(data: Preparation, x_aciel_field_token: str = Header(default="")):
     require_secret("ACIEL_FIELD_COMPANION_TOKEN", x_aciel_field_token)
     try:
         async with database() as db:
-            reply = await db.post("aciel_field_prepared", json={"id": data.id},
-                headers={"Prefer": "resolution=ignore-duplicates,return=minimal"})
+            reply = await db.post("rpc/aciel_field_prepare", json={
+                "p_id": data.id, "p_spot": str(data.spot_id) if data.spot_id else ICHIJO,
+            })
             reply.raise_for_status()
-            latest = await db.post("rpc/aciel_field_latest", json={})
-            latest.raise_for_status()
     except httpx.HTTPError:
         raise HTTPException(502, "Investigation storage unavailable") from None
-    if latest.json() != data.id:
+    result = reply.json()
+    if result == "daily_limit":
+        raise HTTPException(429, "One investigation per Japan calendar day")
+    if result == "id_conflict":
         raise HTTPException(409, "Use a newer investigation ID")
+    if result != "accepted":
+        raise HTTPException(502, "Unexpected investigation storage response")
     return Response(status_code=204)
 
 
