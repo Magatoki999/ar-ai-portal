@@ -1,0 +1,47 @@
+"""Private one-device relay from the Kitan Companion to StopWatch."""
+import httpx
+from fastapi import APIRouter, Header, HTTPException, Response
+from pydantic import BaseModel, ConfigDict, Field
+from .aciel_journal import database, require_secret
+
+router = APIRouter(prefix="/api/aciel/field")
+ICHIJO = "2c403302-008d-4011-bdc3-c885c599d12a"
+
+
+class Stamp(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    id: int = Field(ge=1, le=268435455)
+    spot_id: str
+
+
+@router.post("/stamp", status_code=204)
+async def put_stamp(event: Stamp, x_aciel_field_token: str = Header(default="")):
+    require_secret("ACIEL_FIELD_COMPANION_TOKEN", x_aciel_field_token)
+    if event.spot_id != ICHIJO:
+        raise HTTPException(422, "This trial uses Ichijo Modoribashi")
+    try:
+        async with database() as db:
+            reply = await db.post(
+                "aciel_field_stamps", json={"id": event.id},
+                headers={"Prefer": "resolution=ignore-duplicates,return=minimal"},
+            )
+            reply.raise_for_status()
+    except httpx.HTTPError:
+        raise HTTPException(502, "Stamp storage unavailable") from None
+    return Response(status_code=204)
+
+
+@router.get("/stamp/{id}")
+async def get_stamp(id: int, x_magatoki_bear_token: str = Header(default="")):
+    require_secret("MAGATOKI_BEAR_ACCESS_TOKEN", x_magatoki_bear_token)
+    if not 1 <= id <= 268435455:
+        raise HTTPException(422, "Invalid investigation ID")
+    try:
+        async with database() as db:
+            result = await db.get("aciel_field_stamps", params={"id": f"eq.{id}", "select": "id"})
+            result.raise_for_status()
+    except httpx.HTTPError:
+        raise HTTPException(502, "Stamp storage unavailable") from None
+    # Leave the receipt in place so network/advertising retries never lose it.
+    return Response(status_code=200 if result.json() else 204,
+                    headers={"Cache-Control": "no-store"})
