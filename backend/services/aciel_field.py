@@ -9,7 +9,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from .aciel_journal import database, require_secret
 
 router = APIRouter(prefix="/api/aciel/field")
-ICHIJO = "2c403302-008d-4011-bdc3-c885c599d12a"
 
 
 class Stamp(BaseModel):
@@ -31,7 +30,9 @@ async def put_stamp(event: Stamp, x_aciel_field_token: str = Header(default=""))
             rows = prepared.json()
             if not rows:
                 raise HTTPException(422, "Prepare the investigation before sending an observation")
-            target = rows[0]["spot_id"] or ICHIJO
+            target = rows[0]["spot_id"]
+            if target is None:
+                raise HTTPException(422, "Investigation destination is missing")
             if str(event.spot_id) != target:
                 raise HTTPException(422, "Observation does not match the investigation destination")
             reply = await db.post(
@@ -66,7 +67,7 @@ class Preparation(BaseModel):
     id: int = Field(ge=1, le=268435455)
 
 
-    spot_id: UUID | None = Field(default=None, strict=False)
+    spot_id: UUID = Field(strict=False)
 
 
 @router.post("/prepare", status_code=204)
@@ -75,7 +76,7 @@ async def prepare(data: Preparation, x_aciel_field_token: str = Header(default="
     try:
         async with database() as db:
             reply = await db.post("rpc/aciel_field_prepare", json={
-                "p_id": data.id, "p_spot": str(data.spot_id) if data.spot_id else ICHIJO,
+                "p_id": data.id, "p_spot": str(data.spot_id),
             })
             reply.raise_for_status()
     except httpx.HTTPError:
