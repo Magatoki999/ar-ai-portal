@@ -2,11 +2,13 @@
 import base64
 from datetime import datetime, timedelta, timezone
 from html import escape
+from html.parser import HTMLParser
 from pathlib import Path
 from string import Template
 import os
 import json
 import math
+import re
 import secrets
 from typing import Annotated, Literal
 
@@ -222,7 +224,7 @@ def growth_chart(rows: list[dict], state: dict | None, start: datetime | None,
         if top == bottom:
             bottom = max(0, bottom - step)
             top += step
-        W, H, left, right, up, down = 720, 248, 62, 692, 22, 199
+        W, H, left, right, up, down = 600, 235, 58, 580, 20, 186
         def x(t): return left + (right - left) * (t - begin).total_seconds() / span
         def y(p): return down - (down - up) * (p - bottom) / (top - bottom)
         grid = []
@@ -230,13 +232,13 @@ def growth_chart(rows: list[dict], state: dict | None, start: datetime | None,
             yy = y(point)
             grid.append(f'<line x1="{left}" y1="{yy:.2f}" x2="{right}" y2="{yy:.2f}" stroke="currentColor" opacity=".15"/>'
                         f'<text x="{left-9}" y="{yy+5:.2f}" text-anchor="end">{point:,}</text>')
-        for i in range(5):
-            t = begin + (end - begin) * (i / 4)
+        for i in range(3):
+            t = begin + (end - begin) * (i / 2)
             xx = x(t)
             fmt = "%m/%d %H:%M" if span <= 86400 * 2 else "%m/%d"
             if span > 86400 * 365:
                 fmt = "%Y/%m"
-            anchor = "start" if i == 0 else ("end" if i == 4 else "middle")
+            anchor = "start" if i == 0 else ("end" if i == 2 else "middle")
             grid.append(f'<line x1="{xx:.2f}" y1="{down}" x2="{xx:.2f}" y2="{down+5}" stroke="currentColor" opacity=".4"/>'
                         f'<text x="{xx:.2f}" y="{down+23}" text-anchor="{anchor}">{t.astimezone(jst).strftime(fmt)}</text>')
         coords = " ".join(f"{x(t):.2f},{y(p):.2f}" for t, p in records)
@@ -251,22 +253,132 @@ def growth_chart(rows: list[dict], state: dict | None, start: datetime | None,
         caption = ("まだ1件の実測値です。次の成長変化から線が表示されます。" if len(records) == 1
                    else f"期間内の記録差 {change:+,}点")
         plot = (f'<svg class="acj-plot" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" role="img" aria-label="成長ポイントの推移">'
-                f'<title>成長ポイントの実測履歴</title><g fill="currentColor" font-size="14">{"".join(grid)}</g>'
+                f'<title>成長ポイントの実測履歴</title><g fill="currentColor" font-size="16">{"".join(grid)}</g>'
                 f'<polyline points="{coords}" fill="none" stroke="#299a96" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'
                 f'{"".join(marks)}</svg><p class="acj-note">{caption}　{len(records):,}記録</p>')
     return f"""<section class="acj-growth" aria-labelledby="acj-growth-title">
 <style>
-.acj-growth{{box-sizing:border-box;width:100%;max-width:760px;margin:1.5rem auto;padding:1rem;border:1px solid rgba(128,128,128,.35);border-radius:14px}}
-.acj-growth h2{{margin:0 0 .5rem;font-size:1.15rem}} .acj-value{{font-size:2rem;font-weight:700;margin:.25rem 0;font-variant-numeric:tabular-nums}}
-.acj-value small{{font-size:.9rem}} .acj-nav{{display:flex;gap:.5rem;flex-wrap:wrap;margin:.75rem 0}}
+.acj-growth{{box-sizing:border-box;grid-column:1/-1;flex-basis:100%;width:100%;max-width:100%;min-width:0;margin:.5rem auto 1rem;padding:1rem;border:1px solid rgba(128,128,128,.35);border-radius:14px}}
+.acj-growth h2{{margin:0;font-size:1.12rem}} .acj-top{{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap}} .acj-value{{font-size:1.65rem;font-weight:700;margin:0;font-variant-numeric:tabular-nums;white-space:nowrap}}
+.acj-value small{{font-size:.9rem}} .acj-nav{{display:flex;gap:.4rem;flex-wrap:wrap;margin:.7rem 0 .4rem}}
 .acj-nav a{{text-decoration:none;color:inherit;padding:.4rem .8rem;border:1px solid rgba(128,128,128,.4);border-radius:8px;font-size:.9rem}}
-.acj-nav a[aria-current=page]{{background:#176c68;color:white;border-color:#176c68}} .acj-plot{{width:100%;height:auto;display:block}}
-.acj-note{{opacity:.8;font-size:.85rem;margin:.5rem 0}} .acj-entry-detail{{display:block;overflow-wrap:anywhere;font-size:.85em;opacity:.8}}
+.acj-nav a[aria-current=page]{{background:#176c68;color:white;border-color:#176c68}} .acj-plot{{width:100%;height:auto;max-height:270px;display:block}}
+.acj-note{{opacity:.8;font-size:.85rem;margin:.35rem 0}} .acj-entry-detail{{display:block;overflow-wrap:anywhere;font-size:.85em;opacity:.8}}
+.acj-history-more{{margin:.6rem 0 0;padding:.1rem 0;border-top:1px solid rgba(128,128,128,.25)}} .acj-history-more summary{{cursor:pointer;padding:.75rem .15rem;font-weight:600;color:inherit}} .acj-history-more summary:focus-visible{{outline:2px solid #299a96;outline-offset:2px}} .acj-history-more ol{{margin-top:.3rem}}
 </style>
-<h2 id="acj-growth-title">成長ポイントの推移</h2><p class="acj-value">{title}</p>
+<div class="acj-top"><h2 id="acj-growth-title">成長ポイントの推移</h2><p class="acj-value">{title}</p></div>
 <nav class="acj-nav" aria-label="成長履歴の表示期間">{links}</nav>{status}{plot}
 <p class="acj-note">成長の変化時と最新同期時の実測値。過去に履歴が保存されていない期間は表示しません。</p>
 </section>"""
+
+
+class _JournalLayoutParser(HTMLParser):
+    """Find the real history block without assuming its CSS or tag names."""
+    _void = frozenset("area base br col embed hr img input link meta param source track wbr".split())
+
+    def __init__(self, source: str):
+        super().__init__(convert_charrefs=True)
+        self.line_offsets = [0]
+        for line in source.splitlines(keepends=True):
+            self.line_offsets.append(self.line_offsets[-1] + len(line))
+        self.stack = []
+        self.history = []
+        self.labels = []
+        self.feed(source)
+        self.close()
+
+    def position(self):
+        row, column = self.getpos()
+        return self.line_offsets[row - 1] + column
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in self._void:
+            self.stack.append({"tag": tag, "start": self.position(), "end": None})
+
+    def handle_startendtag(self, tag, attrs):
+        pass
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i]["tag"] == tag:
+                for node in self.stack[i:]:
+                    node["end"] = self.position()
+                del self.stack[i:]
+                break
+
+    def handle_data(self, data):
+        if any(node["tag"] in ("script", "style", "title") for node in self.stack):
+            return
+        if _HISTORY_TOKEN.search(data):
+            self.history.append((self.position(), self.stack[:]))
+        if "最近の出来事" in "".join(data.split()):
+            self.labels.append((self.position(), self.stack[:]))
+
+
+_HISTORY_TOKEN = re.compile(r"(?<!\$)\$(?:\{history\}|history\b)")
+_DYNAMIC_TOKEN = re.compile(r"(?<!\$)\$(?:\{([a-z_][a-z_0-9]*)\}|([a-z_][a-z_0-9]*))", re.I)
+
+
+def place_growth_chart(template: str) -> tuple[str, str]:
+    """Put chart before the recent-activity card, not inside the event list.
+
+    Only the template text in memory is changed. The installed HTML asset is
+    left untouched. Fail closed for unsupported templates at install preflight.
+    """
+    parser = _JournalLayoutParser(template)
+    if len(parser.history) != 1 or len(_HISTORY_TOKEN.findall(template)) != 1:
+        raise ValueError("journal.html must contain one visible history placeholder.")
+    position, history_stack = parser.history[0]
+    earlier = [item for item in parser.labels if item[0] < position]
+    label_stack = earlier[-1][1] if earlier else []
+    containers = {"section", "article", "aside", "div"}
+    # Prefer a complete, standalone recent-event card shared with its heading.
+    # If the surrounding container also holds other status fields, do not lift
+    # the chart above those fields; instead insert before the local heading.
+    for node in reversed(history_stack):
+        if node["tag"] not in containers or node["end"] is None:
+            continue
+        if label_stack and not any(node is label for label in label_stack):
+            continue
+        body = template[node["start"]:node["end"]]
+        identifiers = {a or b for a, b in _DYNAMIC_TOKEN.findall(body)}
+        if identifiers == {"history"}:
+            index = node["start"]
+            return template[:index] + "${acj_chart}\n" + template[index:], "before recent activity card"
+    # A known heading may directly precede the list in a shared main/card.
+    for node in reversed(label_stack):
+        if node["tag"] in {"h1", "h2", "h3", "h4", "h5", "h6", "div", "p", "header"}:
+            if node["end"] is not None and node["end"] < position:
+                index = node["start"]
+                return template[:index] + "${acj_chart}\n" + template[index:], "before recent activity heading"
+    # Some versions expose only a history container, without a text heading.
+    # Insert before that complete container rather than inside an ordered list.
+    for node in reversed(history_stack):
+        if node["tag"] in containers and node["end"] is not None:
+            identifiers = {a or b for a, b in _DYNAMIC_TOKEN.findall(template[node["start"]:node["end"]])}
+            if identifiers == {"history"}:
+                index = node["start"]
+                return template[:index] + "${acj_chart}\n" + template[index:], "before history container"
+    # A placeholder directly under main/body is also a valid block boundary.
+    if history_stack and history_stack[-1]["tag"] in {"main", "body", "section", "article", "div"}:
+        match = _HISTORY_TOKEN.search(template, position)
+        if match:
+            index = match.start()
+            return template[:index] + "${acj_chart}\n" + template[index:], "before history placeholder"
+    raise ValueError("Could not safely locate the recent activity block.")
+
+
+def render_history(entries: list[dict], notices: list[str]) -> str:
+    # Preserve all 30 events the previous page displayed; show the newest five
+    # initially, with the remainder available in a native expandable section.
+    rows = entries[:30]
+    first = "".join(render_entry(entry) for entry in rows[:5])
+    remaining = "".join(render_entry(entry) for entry in rows[5:])
+    history = f'<ol>{first}</ol>' if first else '<p>記録はまだありません。</p>'
+    if remaining:
+        history += (f'<details class="acj-history-more"><summary>残り{len(rows) - 5}件を表示</summary>'
+                    f'<ol start="6">{remaining}</ol></details>')
+    return history + "".join(f'<p class="acj-note">{escape(note)}</p>' for note in notices)
 
 
 def insert_chart(page: str, chart: str) -> str:
@@ -368,13 +480,16 @@ async def journal(request: Request, credentials: HTTPBasicCredentials | None = D
                       updated=local_time(state["synced_at"]) + " JST",
                       unlock="すべての装備を獲得しました。" if emerald else
                       f"{name}まで あと {max(0, goal_points - points):,}点・観測{max(0, goal_days - days)}日")
-    items = "".join(render_entry(entry) for entry in entries[:30])
-    values["history"] = (f"<ol>{items}</ol>" if items else "<p>記録はまだありません。</p>") + "".join(
-        f'<p class="acj-note">{escape(note)}</p>' for note in notices
-    )
+    values["history"] = render_history(entries, notices)
     values["image"] = base64.b64encode((files / f"{art}.png").read_bytes()).decode("ascii")
-    html = Template((files / "journal.html").read_text(encoding="utf-8"))
+    template = (files / "journal.html").read_text(encoding="utf-8")
     refresh = escape(request.url.path + f"?period={period}", quote=True)
-    page = html.substitute(values, refresh=refresh)
     chart = growth_chart(growth_rows, state, start, now, period, request.url.path, growth_available)
-    return HTMLResponse(insert_chart(page, chart), headers=private_headers)
+    try:
+        placed, _ = place_growth_chart(template)
+    except ValueError:
+        # If a future template changes unexpectedly, keep the page functional.
+        page = insert_chart(Template(template).substitute(values, refresh=refresh), chart)
+    else:
+        page = Template(placed).substitute(values, refresh=refresh, acj_chart=chart)
+    return HTMLResponse(page, headers=private_headers)
