@@ -5,8 +5,10 @@ from html import escape
 from pathlib import Path
 from string import Template
 import os
+import json
+import math
 import secrets
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -98,8 +100,200 @@ def care_wish(energy: int, mode: int) -> tuple[str, str]:
     return "何か面白いもの、見つけた？", "iPhoneで写真を共有して、G2で何が写っているか聞く。"
 
 
+# The existing journal state is the source of truth. A field receipt is not a
+# device acknowledgement; show the receipt as such, never as an earned award.
+def spot_names() -> dict:
+    try:
+        catalog = json.loads((files / "field_spot_names.json").read_text(encoding="utf-8"))
+        if isinstance(catalog, dict):
+            return {str(k): str(v) for k, v in catalog.items() if isinstance(v, str) and v.strip()}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+async def field_entries(db: httpx.AsyncClient) -> list[dict]:
+    result = await db.get("aciel_field_stamps", params={
+        "select": "id,outcome,created_at", "order": "created_at.desc,id.desc", "limit": 30,
+    })
+    result.raise_for_status()
+    receipts = [r for r in result.json() if r.get("outcome") in ("stamp", "revisit")]
+    if not receipts:
+        return []
+    ids = ",".join(str(int(r["id"])) for r in receipts)
+    result = await db.get("aciel_field_prepared", params={
+        "id": f"in.({ids})", "select": "id,spot_id",
+    })
+    result.raise_for_status()
+    destinations = {r["id"]: r.get("spot_id") for r in result.json()}
+    catalog = spot_names()
+    entries = []
+    for row in receipts:
+        spot = destinations.get(row["id"])
+        stamp = row["outcome"] == "stamp"
+        label = "調査結果を受信：新規押印" if stamp else "調査結果を受信：再訪"
+        detail = "調査先：" + (catalog.get(spot) or f"ID {spot}" if spot else "不明")
+        detail += "・規定加点 " + ("+6" if stamp else "+2") + "点（帰室・加点の確認とは別）"
+        entries.append(dict(kind=6, label=label, detail=detail, synced_at=row["created_at"]))
+    return entries
+
+
+def period_start(period: str, now: datetime) -> datetime | None:
+    if period == "all":
+        return None
+    midnight = now.astimezone(jst).replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight - timedelta(days=int(period) - 1)
+
+
+async def growth_series(db: httpx.AsyncClient, state: dict, start: datetime | None) -> list[dict]:
+    params = {
+        "select": "id,points,previous_points,observed_at",
+        "device_id": f"eq.{state['device_id']}",
+        "observed_at": f"lte.{state['synced_at']}",
+        "order": "observed_at.asc,id.asc", "limit": 500,
+    }
+    if start:
+        params["and"] = f"(observed_at.gte.{start.isoformat()})"
+    rows = []
+    while True:
+        result = await db.get("aciel_journal_growth", params={**params, "offset": len(rows)})
+        result.raise_for_status()
+        page = result.json()
+        if not page:
+            break
+        rows.extend(page)
+    return rows
+
+
+async def recent_growth(db: httpx.AsyncClient, state: dict) -> list[dict]:
+    result = await db.get("aciel_journal_growth", params={
+        "select": "id,points,previous_points,observed_at", "device_id": f"eq.{state['device_id']}",
+        "observed_at": f"lte.{state['synced_at']}", "previous_points": "not.is.null",
+        "order": "observed_at.desc,id.desc", "limit": 30,
+    })
+    result.raise_for_status()
+    entries = []
+    for row in result.json():
+        previous, points = int(row["previous_points"]), int(row["points"])
+        change = points - previous
+        if change:
+            entries.append(dict(kind=7, synced_at=row["observed_at"],
+                                label=f"成長ポイント {change:+d}点",
+                                detail=f"{previous:,}点 → {points:,}点（同期時に確認）"))
+    return entries
+
+
+def growth_chart(rows: list[dict], state: dict | None, start: datetime | None,
+                 now: datetime, period: str, path: str, available: bool) -> str:
+    # Plot only recorded points. The last synchronized state is also a real
+    # observation, even when there has been no change since the previous row.
+    records = [(datetime.fromisoformat(r["observed_at"]), int(r["points"])) for r in rows]
+    if state:
+        latest = (datetime.fromisoformat(state["synced_at"]), int(state["points"]))
+        if (start is None or latest[0] >= start) and latest not in records:
+            records.append(latest)
+    records = sorted(records, key=lambda r: r[0])
+    path = escape(path, quote=True)
+    links = "".join(
+        f'<a href="{path}?period={key}"'
+        + (' aria-current="page"' if key == period else '')
+        + f'>{label}</a>'
+        for key, label in (("7", "7日"), ("30", "30日"), ("all", "全期間"))
+    )
+    status = "" if available else '<p class="acj-note">履歴を取得できません。最新同期値のみ表示しています。</p>'
+    title = f'{int(state["points"]):,}<small> 点</small>' if state else "—"
+    if not records:
+        plot = '<p class="acj-note">この期間の成長記録はまだありません。</p>'
+    else:
+        # Date interval is fixed for 7/30-day views, and actual recorded range
+        # for all-time. Never extend points to dates when nothing was synced.
+        begin = start or records[0][0]
+        end = max(now, records[-1][0]) if start else records[-1][0]
+        if begin >= end:
+            begin, end = begin - timedelta(hours=12), end + timedelta(hours=12)
+        span = (end - begin).total_seconds()
+        lo = min(p for _, p in records)
+        hi = max(p for _, p in records)
+        raw_step = max(1, (hi - lo) / 4)
+        unit = 10 ** math.floor(math.log10(raw_step))
+        step = max(1, next(n * unit for n in (1, 2, 5, 10) if n * unit >= raw_step))
+        bottom = max(0, math.floor(lo / step) * step)
+        top = math.ceil(hi / step) * step
+        if top == bottom:
+            bottom = max(0, bottom - step)
+            top += step
+        W, H, left, right, up, down = 720, 248, 62, 692, 22, 199
+        def x(t): return left + (right - left) * (t - begin).total_seconds() / span
+        def y(p): return down - (down - up) * (p - bottom) / (top - bottom)
+        grid = []
+        for point in range(int(bottom), int(top) + 1, int(step)):
+            yy = y(point)
+            grid.append(f'<line x1="{left}" y1="{yy:.2f}" x2="{right}" y2="{yy:.2f}" stroke="currentColor" opacity=".15"/>'
+                        f'<text x="{left-9}" y="{yy+5:.2f}" text-anchor="end">{point:,}</text>')
+        for i in range(5):
+            t = begin + (end - begin) * (i / 4)
+            xx = x(t)
+            fmt = "%m/%d %H:%M" if span <= 86400 * 2 else "%m/%d"
+            if span > 86400 * 365:
+                fmt = "%Y/%m"
+            anchor = "start" if i == 0 else ("end" if i == 4 else "middle")
+            grid.append(f'<line x1="{xx:.2f}" y1="{down}" x2="{xx:.2f}" y2="{down+5}" stroke="currentColor" opacity=".4"/>'
+                        f'<text x="{xx:.2f}" y="{down+23}" text-anchor="{anchor}">{t.astimezone(jst).strftime(fmt)}</text>')
+        coords = " ".join(f"{x(t):.2f},{y(p):.2f}" for t, p in records)
+        marks = []
+        # All observations are used in the line; dots are limited for clarity.
+        if len(records) <= 60:
+            for t, p in records:
+                marks.append(f'<circle cx="{x(t):.2f}" cy="{y(p):.2f}" r="3" fill="#299a96"><title>{t.astimezone(jst):%Y/%m/%d %H:%M} JST・{p:,}点</title></circle>')
+        t, p = records[-1]
+        marks.append(f'<circle cx="{x(t):.2f}" cy="{y(p):.2f}" r="5" fill="#299a96" stroke="currentColor" stroke-width="1"><title>{t.astimezone(jst):%Y/%m/%d %H:%M} JST・{p:,}点</title></circle>')
+        change = records[-1][1] - records[0][1]
+        caption = ("まだ1件の実測値です。次の成長変化から線が表示されます。" if len(records) == 1
+                   else f"期間内の記録差 {change:+,}点")
+        plot = (f'<svg class="acj-plot" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" role="img" aria-label="成長ポイントの推移">'
+                f'<title>成長ポイントの実測履歴</title><g fill="currentColor" font-size="14">{"".join(grid)}</g>'
+                f'<polyline points="{coords}" fill="none" stroke="#299a96" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'
+                f'{"".join(marks)}</svg><p class="acj-note">{caption}　{len(records):,}記録</p>')
+    return f"""<section class="acj-growth" aria-labelledby="acj-growth-title">
+<style>
+.acj-growth{{box-sizing:border-box;width:100%;max-width:760px;margin:1.5rem auto;padding:1rem;border:1px solid rgba(128,128,128,.35);border-radius:14px}}
+.acj-growth h2{{margin:0 0 .5rem;font-size:1.15rem}} .acj-value{{font-size:2rem;font-weight:700;margin:.25rem 0;font-variant-numeric:tabular-nums}}
+.acj-value small{{font-size:.9rem}} .acj-nav{{display:flex;gap:.5rem;flex-wrap:wrap;margin:.75rem 0}}
+.acj-nav a{{text-decoration:none;color:inherit;padding:.4rem .8rem;border:1px solid rgba(128,128,128,.4);border-radius:8px;font-size:.9rem}}
+.acj-nav a[aria-current=page]{{background:#176c68;color:white;border-color:#176c68}} .acj-plot{{width:100%;height:auto;display:block}}
+.acj-note{{opacity:.8;font-size:.85rem;margin:.5rem 0}} .acj-entry-detail{{display:block;overflow-wrap:anywhere;font-size:.85em;opacity:.8}}
+</style>
+<h2 id="acj-growth-title">成長ポイントの推移</h2><p class="acj-value">{title}</p>
+<nav class="acj-nav" aria-label="成長履歴の表示期間">{links}</nav>{status}{plot}
+<p class="acj-note">成長の変化時と最新同期時の実測値。過去に履歴が保存されていない期間は表示しません。</p>
+</section>"""
+
+
+def insert_chart(page: str, chart: str) -> str:
+    # The existing HTML/photo assets are kept intact. Use the main container
+    # when the installed template has one; otherwise insert before body close.
+    for tag in ("</main>", "</body>"):
+        position = page.lower().rfind(tag)
+        if position >= 0:
+            return page[:position] + chart + page[position:]
+    return page + chart
+
+
+def render_entry(entry: dict) -> str:
+    label = entry["label"] if "label" in entry else entry_label(entry["kind"], entry["quantity"])
+    detail = f'<small class="acj-entry-detail">{escape(entry["detail"])}</small>' if entry.get("detail") else ""
+    return f'<li><strong>{escape(label)}</strong>{detail}<time>{local_time(entry["synced_at"])} JST</time></li>'
+
+
+
 @router.get("", response_class=HTMLResponse)
-async def journal(request: Request, credentials: HTTPBasicCredentials | None = Depends(basic)):
+async def journal(request: Request, credentials: HTTPBasicCredentials | None = Depends(basic),
+                  period: Literal["7", "30", "all"] = "30"):
+    now = datetime.now(jst)
+    start = period_start(period, now)
+    growth_rows = []
+    growth_available = True
+    notices = []
     password = credentials.password if credentials and credentials.username == "aciel" else ""
     require_secret("ACIEL_JOURNAL_WEB_PASSWORD", password, challenge=True)
     try:
@@ -136,6 +330,17 @@ async def journal(request: Request, credentials: HTTPBasicCredentials | None = D
                 )
                 events.raise_for_status()
                 entries.extend(events.json())
+                try:
+                    entries.extend(await field_entries(db))
+                except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                    notices.append("調査結果を読み込めませんでした。")
+                try:
+                    growth_rows = await growth_series(db, state, start)
+                    entries.extend(await recent_growth(db, state))
+                except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                    growth_available = False
+                    growth_rows = []
+                    notices.append("成長変化の記録を読み込めませんでした。")
                 entries.sort(
                     key=lambda row: (-datetime.fromisoformat(row["synced_at"]).timestamp(), row["kind"])
                 )
@@ -163,12 +368,13 @@ async def journal(request: Request, credentials: HTTPBasicCredentials | None = D
                       updated=local_time(state["synced_at"]) + " JST",
                       unlock="すべての装備を獲得しました。" if emerald else
                       f"{name}まで あと {max(0, goal_points - points):,}点・観測{max(0, goal_days - days)}日")
-    items = "".join(
-        f'<li><strong>{entry_label(entry["kind"], entry["quantity"])}</strong>'
-        f'<time>{local_time(entry["synced_at"])} JST</time></li>' for entry in entries[:30]
+    items = "".join(render_entry(entry) for entry in entries[:30])
+    values["history"] = (f"<ol>{items}</ol>" if items else "<p>記録はまだありません。</p>") + "".join(
+        f'<p class="acj-note">{escape(note)}</p>' for note in notices
     )
-    values["history"] = f"<ol>{items}</ol>" if items else "<p>記録はまだありません。</p>"
     values["image"] = base64.b64encode((files / f"{art}.png").read_bytes()).decode("ascii")
     html = Template((files / "journal.html").read_text(encoding="utf-8"))
-    return HTMLResponse(html.substitute(values, refresh=escape(request.url.path, quote=True)),
-                        headers=private_headers)
+    refresh = escape(request.url.path + f"?period={period}", quote=True)
+    page = html.substitute(values, refresh=refresh)
+    chart = growth_chart(growth_rows, state, start, now, period, request.url.path, growth_available)
+    return HTMLResponse(insert_chart(page, chart), headers=private_headers)
