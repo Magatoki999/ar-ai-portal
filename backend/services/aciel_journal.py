@@ -11,12 +11,13 @@ import math
 import re
 import secrets
 from typing import Annotated, Literal
+from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 router = APIRouter(prefix="/api/aciel/journal")
 basic = HTTPBasic(auto_error=False)
@@ -398,6 +399,128 @@ def render_entry(entry: dict) -> str:
 
 
 
+class MediaReport(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    report_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    kind: Literal["book", "movie"]
+    title: str = Field(min_length=1, max_length=255)
+    reported_at: int = Field(ge=1704067200, le=4102444800)
+    result: int = Field(ge=0, le=8)
+    points_added: int | None = Field(default=None, ge=0, le=3)
+    total_points: int | None = Field(default=None, ge=0, le=9999)
+
+    @model_validator(mode="after")
+    def check_report(self):
+        if (not self.title.strip() or len(self.title.encode("utf-8")) > 255
+                or any(ord(c) < 32 or ord(c) == 127 for c in self.title)):
+            raise ValueError("Invalid title")
+        if self.result == 0:
+            if not self.points_added or self.total_points is None or self.total_points < self.points_added:
+                raise ValueError("Missing award receipt")
+        elif self.result == 4:
+            if self.points_added != 0 or self.total_points != 9999:
+                raise ValueError("Invalid full-growth receipt")
+        elif self.points_added is not None or self.total_points is not None:
+            raise ValueError("Unconfirmed or rejected action cannot claim points")
+        return self
+
+
+def media_payload(data: MediaReport) -> dict:
+    return {
+        "report_id": str(UUID(data.report_id)),
+        "kind": data.kind, "title": data.title,
+        "reported_at": datetime.fromtimestamp(data.reported_at, timezone.utc).isoformat(),
+        "result": data.result, "points_added": data.points_added, "total_points": data.total_points,
+    }
+
+
+def same_media_report(stored: dict, payload: dict) -> bool:
+    return (all(stored.get(k) == v for k, v in payload.items() if k != "reported_at")
+            and datetime.fromisoformat(stored["reported_at"]) == datetime.fromisoformat(payload["reported_at"]))
+
+
+@router.post("/media")
+async def put_media(data: MediaReport, x_magatoki_bear_token: str = Header(default="")):
+    require_secret("MAGATOKI_BEAR_ACCESS_TOKEN", x_magatoki_bear_token)
+    payload = media_payload(data)
+    try:
+        async with database() as db:
+            inserted = await db.post("aciel_journal_media", json=payload, headers={
+                "Prefer": "resolution=ignore-duplicates,return=representation",
+            })
+            inserted.raise_for_status()
+            rows = inserted.json() if inserted.content else []
+            if not rows:
+                existing = await db.get("aciel_journal_media", params={
+                    "report_id": f"eq.{payload['report_id']}",
+                    "select": ",".join(payload.keys()), "limit": 1,
+                })
+                existing.raise_for_status()
+                rows = existing.json()
+            if not rows:
+                raise HTTPException(502, "Report storage not confirmed")
+            if not same_media_report(rows[0], payload):
+                raise HTTPException(409, "Report ID already belongs to different content")
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        raise HTTPException(502, "Report storage is unavailable") from None
+    return {"ok": True}
+
+
+def media_result_label(row: dict) -> str:
+    result = row["result"]
+    if result == 0:
+        return f"成長 +{row['points_added']}点"
+    if result == 4:
+        return "成長上限・加点なし"
+    return {
+        1: "睡眠中・加点なし", 2: "別の動作中・加点なし",
+        3: "成長保存エラー", 5: "加点未確認", 6: "日付未確認",
+        7: "アクション・加点未確認", 8: "アクション未開始・加点なし",
+    }.get(result, "加点未確認")
+
+
+async def load_media(db: httpx.AsyncClient) -> dict:
+    """Keep books and films separately discoverable, regardless of activity mix."""
+    output = {}
+    for kind in ("book", "movie"):
+        response = await db.get("aciel_journal_media", params={
+            "select": "report_id,kind,title,reported_at,result,points_added,total_points",
+            "kind": f"eq.{kind}", "order": "reported_at.desc,report_id.desc", "limit": 30,
+        })
+        response.raise_for_status()
+        output[kind] = response.json()
+    return output
+
+
+def media_panel(records: dict, failed: bool) -> str:
+    def entry(row):
+        return (f'<li><strong>{escape(row["title"])}</strong>'
+                f'<small>{local_time(row["reported_at"])} JST · {escape(media_result_label(row))}</small></li>')
+    sections = []
+    for kind, label in (("book", "読書"), ("movie", "映画鑑賞")):
+        rows = records.get(kind, [])
+        first = "".join(entry(row) for row in rows[:3])
+        rest = "".join(entry(row) for row in rows[3:])
+        content = f"<ul>{first}</ul>" if first else "<p>まだ記録はありません。</p>"
+        if rest:
+            content += f'<details><summary>残り{len(rows)-3}件を表示</summary><ul>{rest}</ul></details>'
+        sections.append(f'<div class="acj-media-group"><h3>{label}</h3>{content}</div>')
+    if failed:
+        sections = ['<p class="acj-note">作品の記録を取得できませんでした。</p>']
+    return f"""<section class="acj-media" aria-labelledby="acj-media-label">
+<style>
+.acj-media{{box-sizing:border-box;width:100%;min-width:0;grid-column:1/-1;flex-basis:100%;margin:.5rem auto 1rem;padding:1rem;border:1px solid rgba(128,128,128,.35);border-radius:14px}}
+.acj-media h2{{font-size:1.12rem;margin:0 0 .7rem}} .acj-media h3{{font-size:1rem;margin:0 0 .45rem}}
+.acj-media-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:1rem}}
+.acj-media-group{{min-width:0}} .acj-media-group ul{{list-style:none;padding:0;margin:0}}
+.acj-media-group li{{display:block;border-bottom:1px solid rgba(128,128,128,.23);padding:.55rem 0;overflow-wrap:anywhere}}
+.acj-media-group small{{display:block;font-size:.78rem;opacity:.75;line-height:1.4;margin-top:.2rem}}
+.acj-media-group summary{{cursor:pointer;padding:.65rem 0}} .acj-media-group p{{font-size:.85rem;opacity:.8}}
+</style><h2 id="acj-media-label">文化体験の記録</h2>
+<div class="acj-media-grid">{"".join(sections)}</div>
+<p class="acj-note">各種類の最新30件まで表示。作品名の報告とAcielの加点は別に記録されます。</p></section>"""
+
+
 @router.get("", response_class=HTMLResponse)
 async def journal(request: Request, credentials: HTTPBasicCredentials | None = Depends(basic),
                   period: Literal["7", "30", "all"] = "30"):
@@ -406,6 +529,8 @@ async def journal(request: Request, credentials: HTTPBasicCredentials | None = D
     growth_rows = []
     growth_available = True
     notices = []
+    media_records = {}
+    media_failed = False
     password = credentials.password if credentials and credentials.username == "aciel" else ""
     require_secret("ACIEL_JOURNAL_WEB_PASSWORD", password, challenge=True)
     try:
@@ -453,9 +578,19 @@ async def journal(request: Request, credentials: HTTPBasicCredentials | None = D
                     growth_available = False
                     growth_rows = []
                     notices.append("成長変化の記録を読み込めませんでした。")
-                entries.sort(
-                    key=lambda row: (-datetime.fromisoformat(row["synced_at"]).timestamp(), row["kind"])
-                )
+            try:
+                media_records = await load_media(db)
+                for kind, rows in media_records.items():
+                    label = "読書" if kind == "book" else "映画鑑賞"
+                    entries.extend(dict(kind=8, label=f"{label}：{row['title']}",
+                                        detail=media_result_label(row), synced_at=row["reported_at"])
+                                   for row in rows)
+            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                media_failed = True
+                media_records = {}
+            entries.sort(
+                key=lambda row: (-datetime.fromisoformat(row["synced_at"]).timestamp(), row["kind"])
+            )
     except (httpx.HTTPError, ValueError):
         raise HTTPException(502, "Journal storage is unavailable") from None
 
@@ -485,6 +620,7 @@ async def journal(request: Request, credentials: HTTPBasicCredentials | None = D
     template = (files / "journal.html").read_text(encoding="utf-8")
     refresh = escape(request.url.path + f"?period={period}", quote=True)
     chart = growth_chart(growth_rows, state, start, now, period, request.url.path, growth_available)
+    chart += media_panel(media_records, media_failed)
     try:
         placed, _ = place_growth_chart(template)
     except ValueError:
